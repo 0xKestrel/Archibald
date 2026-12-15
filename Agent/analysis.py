@@ -1,4 +1,3 @@
-
 import json
 import urllib.error
 import urllib.request
@@ -14,6 +13,15 @@ from .config import (
     resolve_project_path,
 )
 
+import time
+
+from rich.console import Console
+from rich.progress import (
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
 
 # ---------------------------------------------------------
 # ARCHIBALD: AI ANALYSIS ENGINE
@@ -32,6 +40,8 @@ MIN_ANALYSIS_CONFIDENCE = 0.75
 
 # During calibration, Scrap recommendations always require approval.
 CALIBRATION_MODE = True
+
+console = Console()
 
 
 # ---------------------------------------------------------
@@ -88,6 +98,7 @@ class ReelAnalysis(BaseModel):
     ]
 
     visual_value: Literal[
+        "unknown",
         "none",
         "low",
         "medium",
@@ -213,6 +224,27 @@ IMPORTANT RULES:
 12. Do not translate Hindi or Punjabi speech into English. Preserve
     their original meaning and identify their language accurately.
     Romanisation can be handled in a later processing stage.
+13. You receive a transcript and metadata, NOT the actual video.
+    Never claim to have seen, watched, or inspected the Reel.
+
+14. Never invent song titles, artist names, lyrics, video scenes,
+    visual descriptions, people, locations, or events.
+
+15. Do not identify a song or artist from garbled or incomplete
+    lyrics. Do not use guesses or outside knowledge to fill gaps.
+
+16. If the transcript is too short, garbled, or unreliable,
+    explicitly acknowledge that the Reel's actual content is unknown.
+
+17. When visual content cannot be established from the transcript,
+    set visual_value to "unknown".
+
+18. When the transcript is unreliable, do not produce detailed
+    factual explanations based on guesses. Prefer REVIEW.
+
+19. Only extract information that is directly supported by the
+    supplied transcript. Clearly distinguish direct evidence
+    from interpretation.
 
 ACTION GUIDANCE:
 
@@ -288,7 +320,8 @@ def load_transcript(reel_id: str) -> dict:
 # OLLAMA COMMUNICATION
 # ---------------------------------------------------------
 
-def call_ollama(transcript: dict) -> ReelAnalysis:
+
+def call_ollama(transcript: dict) -> tuple[ReelAnalysis, dict]:
     """Send a transcript to Ollama and validate its response."""
 
     payload = {
@@ -341,14 +374,39 @@ def call_ollama(transcript: dict) -> ReelAnalysis:
         method="POST",
     )
 
+    request_started = time.perf_counter()
+
     try:
-        with urllib.request.urlopen(
-            request,
-            timeout=REQUEST_TIMEOUT,
-        ) as response:
-            response_data = json.loads(
-                response.read().decode("utf-8")
+        # Rich automatically refreshes the terminal display.
+        # It does not repeatedly poll Ollama or consume meaningful
+        # CPU resources while the model is generating.
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[bold cyan]{task.description}"),
+            TimeElapsedColumn(),
+            console=console,
+            transient=False,
+        ) as progress:
+
+            task_id = progress.add_task(
+                "Qwen is analysing the transcript...",
+                total=None,
             )
+
+            try:
+                with urllib.request.urlopen(
+                    request,
+                    timeout=REQUEST_TIMEOUT,
+                ) as response:
+                    response_data = json.loads(
+                        response.read().decode("utf-8")
+                    )
+
+            finally:
+                progress.update(
+                    task_id,
+                    description="[green]Analysis response received",
+                )
 
     except urllib.error.HTTPError as error:
         details = error.read().decode(
@@ -366,6 +424,8 @@ def call_ollama(transcript: dict) -> ReelAnalysis:
             "Check that the local Ollama service is running."
         ) from error
 
+    request_duration = time.perf_counter() - request_started
+
     message = response_data.get("message", {})
     content = message.get("content")
 
@@ -381,12 +441,127 @@ def call_ollama(transcript: dict) -> ReelAnalysis:
             "Ollama did not return valid JSON."
         ) from error
 
-    return ReelAnalysis.model_validate(parsed)
+    analysis = ReelAnalysis.model_validate(parsed)
+
+    # Ollama reports its internal timing statistics in nanoseconds.
+    # Convert durations to seconds for easier interpretation.
+    def nanoseconds_to_seconds(value):
+        if isinstance(value, (int, float)):
+            return round(value / 1_000_000_000, 3)
+        return None
+
+    performance = {
+        "analysis_request_seconds": round(request_duration, 3),
+        "ollama_total_seconds": nanoseconds_to_seconds(
+            response_data.get("total_duration")
+        ),
+        "ollama_model_load_seconds": nanoseconds_to_seconds(
+            response_data.get("load_duration")
+        ),
+        "ollama_prompt_evaluation_seconds": nanoseconds_to_seconds(
+            response_data.get("prompt_eval_duration")
+        ),
+        "ollama_generation_seconds": nanoseconds_to_seconds(
+            response_data.get("eval_duration")
+        ),
+        "prompt_tokens": response_data.get("prompt_eval_count"),
+        "generated_tokens": response_data.get("eval_count"),
+    }
+
+    return analysis, performance
+
 
 
 # ---------------------------------------------------------
 # PYTHON REVIEW POLICY
 # ---------------------------------------------------------
+
+
+def apply_evidence_guard(
+    transcript: dict,
+    analysis: ReelAnalysis,
+) -> tuple[ReelAnalysis, bool]:
+    """
+    Suppress unsupported analysis when the source transcript
+    is unreliable.
+
+    The model cannot recover missing information by guessing.
+    """
+
+    language_probability = transcript.get(
+        "language_probability"
+    )
+
+    low_language_confidence = (
+        isinstance(language_probability, (int, float))
+        and language_probability < MIN_LANGUAGE_PROBABILITY
+    )
+
+    unreliable_transcript = (
+        analysis.transcript_quality != "reliable"
+    )
+
+    if not low_language_confidence and not unreliable_transcript:
+        return analysis, False
+
+    issues = list(analysis.transcript_issues)
+
+    if low_language_confidence:
+        issues.append(
+            "Python safeguard: Whisper language identification "
+            "confidence is below the configured threshold."
+        )
+
+    if unreliable_transcript:
+        issues.append(
+            "Python safeguard: The model identified the transcript "
+            "as unreliable."
+        )
+
+    # Do not preserve speculative descriptions as factual analysis.
+    guarded_analysis = analysis.model_copy(
+        update={
+            "title": "Unverified Reel content",
+            "content_type": "other",
+            "primary_category": "Miscellaneous",
+            "topic_tags": [],
+            "usefulness": "none",
+            "visual_value": "unknown",
+            "transcript_quality": (
+                analysis.transcript_quality
+            ),
+            "transcript_issues": issues,
+            "spoken_language": "unknown",
+            "summary": (
+                "The available transcript is unreliable. "
+                "The Reel's actual subject cannot be established "
+                "from the supplied text."
+            ),
+            "key_points": [],
+            "detailed_explanation": (
+                "The transcription contains insufficient reliable "
+                "evidence for a meaningful content analysis. "
+                "No factual conclusions about the Reel's subject, "
+                "audio, creator, or visual content have been retained."
+            ),
+            "examples": [],
+            "practical_takeaways": [],
+            "caveats": [
+                "The original media must be inspected before "
+                "its content can be classified reliably."
+            ],
+            "claims_to_verify": [],
+            "recommended_action": "REVIEW",
+            "decision_reason": (
+                "The source transcript failed the evidence-quality "
+                "checks. Manual or visual inspection is required."
+            ),
+            "confidence": 0.0,
+        }
+    )
+
+    return guarded_analysis, True
+
 
 def evaluate_review_requirements(
     transcript: dict,
@@ -445,6 +620,8 @@ def save_analysis(
     transcript: dict,
     analysis: ReelAnalysis,
     review_reasons: list[str],
+    performance: dict,
+    evidence_guard_applied: bool,
 ) -> Path:
     """Save analysis JSON without overwriting existing files."""
 
@@ -483,6 +660,8 @@ def save_analysis(
         "language_probability": transcript.get(
             "language_probability"
         ),
+        "performance": performance,
+        "evidence_guard_applied": evidence_guard_applied,
         "analysis": analysis.model_dump(),
         "effective_action": effective_action,
         "requires_review": bool(review_reasons),
@@ -514,8 +693,11 @@ def save_analysis(
 # PUBLIC ENTRY POINT
 # ---------------------------------------------------------
 
+
 def analyse_reel(reel_id: str) -> dict:
     """Analyse one existing Reel transcript."""
+
+    total_started = time.perf_counter()
 
     print("\nARCHIBALD: AI ANALYSIS ENGINE")
     print("=" * 50)
@@ -533,11 +715,23 @@ def analyse_reel(reel_id: str) -> dict:
 
     print("\nSending transcript to local Ollama model...")
 
-    analysis = call_ollama(transcript)
+    analysis, performance = call_ollama(transcript)
+
+    analysis, evidence_guard_applied = apply_evidence_guard(
+        transcript,
+        analysis,
+    )
 
     review_reasons = evaluate_review_requirements(
         transcript,
         analysis,
+    )
+
+    # This measures the pipeline from transcript loading through
+    # AI analysis and validation, immediately before JSON saving.
+    performance["analysis_pipeline_seconds"] = round(
+        time.perf_counter() - total_started,
+        3,
     )
 
     output_path = save_analysis(
@@ -545,6 +739,8 @@ def analyse_reel(reel_id: str) -> dict:
         transcript,
         analysis,
         review_reasons,
+        performance,
+        evidence_guard_applied,
     )
 
     effective_action = (
@@ -552,6 +748,8 @@ def analyse_reel(reel_id: str) -> dict:
         if review_reasons
         else analysis.recommended_action
     )
+
+    total_elapsed = time.perf_counter() - total_started
 
     print("\n" + "=" * 50)
     print("AI ANALYSIS COMPLETED")
@@ -566,7 +764,32 @@ def analyse_reel(reel_id: str) -> dict:
     print("AI confidence:", analysis.confidence)
     print("AI recommendation:", analysis.recommended_action)
     print("Effective action:", effective_action)
-    print("Analysis saved:", output_path)
+
+    if evidence_guard_applied:
+        print("Evidence safeguard: APPLIED")
+
+    print("\nPERFORMANCE")
+    print("-" * 50)
+    print(
+        f"Ollama request: "
+        f"{performance['analysis_request_seconds']:.2f} seconds"
+    )
+
+    if performance["ollama_model_load_seconds"] is not None:
+        print(
+            f"Model loading: "
+            f"{performance['ollama_model_load_seconds']:.2f} seconds"
+        )
+
+    if performance["ollama_generation_seconds"] is not None:
+        print(
+            f"Model generation: "
+            f"{performance['ollama_generation_seconds']:.2f} seconds"
+        )
+
+    print(f"Total elapsed: {total_elapsed:.2f} seconds")
+
+    print("\nAnalysis saved:", output_path)
 
     if review_reasons:
         print("\nREVIEW REQUIRED")
@@ -581,7 +804,10 @@ def analyse_reel(reel_id: str) -> dict:
         "effective_action": effective_action,
         "requires_review": bool(review_reasons),
         "review_reasons": review_reasons,
+        "performance": performance,
+        "evidence_guard_applied": evidence_guard_applied,
     }
+
 
 
 if __name__ == "__main__":
