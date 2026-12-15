@@ -1,4 +1,3 @@
-
 import subprocess
 from pathlib import Path
 
@@ -7,7 +6,6 @@ import cv2
 from .config import (
     AUDIO_DIR,
     FRAMES_DIR,
-    PROJECT_ROOT,
     resolve_project_path,
 )
 
@@ -23,7 +21,14 @@ def prepare_directories():
 def extract_audio(video_path: Path, reel_id: str) -> Path:
     """Extract mono 16 kHz WAV audio without modifying the source video."""
 
+    if not reel_id or Path(reel_id).name != reel_id:
+        raise ValueError("Invalid reel ID.")
+
     source = resolve_project_path(video_path)
+
+    if not source.is_file():
+        raise FileNotFoundError(source)
+
     output = resolve_project_path(AUDIO_DIR / f"{reel_id}.wav")
     temporary = resolve_project_path(AUDIO_DIR / f"{reel_id}.partial.wav")
 
@@ -31,6 +36,11 @@ def extract_audio(video_path: Path, reel_id: str) -> Path:
 
     if output.exists():
         raise FileExistsError(f"Audio output already exists: {output}")
+
+    if temporary.exists():
+        raise FileExistsError(
+            f"Temporary audio output already exists: {temporary}"
+        )
 
     command = [
         "ffmpeg",
@@ -42,7 +52,7 @@ def extract_audio(video_path: Path, reel_id: str) -> Path:
         "-ac", "1",
         "-ar", "16000",
         "-c:a", "pcm_s16le",
-        "-y",
+        "-n",
         str(temporary),
     ]
 
@@ -59,7 +69,10 @@ def extract_audio(video_path: Path, reel_id: str) -> Path:
         if not temporary.exists() or temporary.stat().st_size < 44:
             raise RuntimeError("Audio extraction produced an invalid WAV file.")
 
-        temporary.replace(output)
+        if output.exists():
+            raise FileExistsError(f"Refusing to overwrite audio: {output}")
+
+        temporary.rename(output)
         return output
 
     except Exception:
@@ -74,10 +87,26 @@ def extract_frames(
 ) -> list[Path]:
     """Extract representative frames at evenly distributed timestamps."""
 
+    if not reel_id or Path(reel_id).name != reel_id:
+        raise ValueError("Invalid reel ID.")
+
+    if frame_count < 1:
+        raise ValueError("frame_count must be at least 1")
+
     source = resolve_project_path(video_path)
+
+    if not source.is_file():
+        raise FileNotFoundError(source)
+
     output_dir = resolve_project_path(FRAMES_DIR / reel_id)
 
     prepare_directories()
+
+    if output_dir.exists():
+        raise FileExistsError(
+            f"Frame output directory already exists: {output_dir}"
+        )
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     capture = cv2.VideoCapture(str(source))
