@@ -23,7 +23,7 @@ OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
 
 MODEL_NAME = "qwen3.5:4b"
 
-REQUEST_TIMEOUT = 600
+REQUEST_TIMEOUT = 900
 
 MAX_TRANSCRIPT_CHARACTERS = 20000
 
@@ -294,6 +294,7 @@ def call_ollama(transcript: dict) -> ReelAnalysis:
     payload = {
         "model": MODEL_NAME,
         "stream": False,
+        "think": False,
         "format": ReelAnalysis.model_json_schema(),
         "messages": [
             {
