@@ -1,4 +1,4 @@
-
+import os
 from pathlib import Path
 
 
@@ -6,60 +6,86 @@ from pathlib import Path
 # ARCHIBALD: PROJECT CONFIGURATION
 # ---------------------------------------------------------
 
-# The project root is determined from this file's location.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-
-# Directories Archibald is permitted to use.
 REELS_DIR = PROJECT_ROOT / "Reels"
 DATABASE_DIR = PROJECT_ROOT / "Database"
 REPORTS_DIR = PROJECT_ROOT / "Reports"
 PROCESSING_DIR = PROJECT_ROOT / "Processing"
+
 AUDIO_DIR = PROCESSING_DIR / "Audio"
 FRAMES_DIR = PROCESSING_DIR / "Frames"
 TRANSCRIPTS_DIR = PROCESSING_DIR / "Transcripts"
 
 WHISPER_MODEL_DIR = PROJECT_ROOT / "Models" / "Whisper"
 
-# Persistent inventory database.
 DATABASE_FILE = DATABASE_DIR / "archibald.db"
-
-# Inventory report.
 INVENTORY_CSV = REPORTS_DIR / "inventory.csv"
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Return whether a path is a symbolic link or Windows junction."""
+
+    return path.is_symlink() or path.is_junction()
 
 
 def resolve_project_path(path: Path) -> Path:
     """
-    Resolve a path and reject anything outside the project root.
-    Also reject existing symbolic links and Windows junctions
-    along the path.
+    Resolve a path while enforcing the project boundary.
+
+    Reject:
+    - Paths outside PROJECT_ROOT.
+    - Symbolic links in the requested path.
+    - Windows junctions in the requested path.
+    - Resolved destinations outside PROJECT_ROOT.
     """
 
-    root = PROJECT_ROOT.resolve()
-    candidate = Path(path).resolve(strict=False)
+    root = PROJECT_ROOT.resolve(strict=True)
+    requested = Path(path)
+
+    # Interpret relative paths from the project root, never the
+    # caller's current working directory.
+    if not requested.is_absolute():
+        requested = root / requested
+
+    # abspath normalises "." and ".." without following symlinks.
+    lexical_path = Path(os.path.abspath(requested))
 
     try:
-        relative = candidate.relative_to(root)
-    except ValueError:
+        relative = lexical_path.relative_to(root)
+    except ValueError as error:
         raise PermissionError(
-            f"Access outside project root forbidden: {candidate}"
+            f"Access outside project root forbidden: {lexical_path}"
+        ) from error
+
+    # Check the project root itself.
+    if _is_link_or_junction(root):
+        raise PermissionError(
+            "Project root cannot be a symbolic link or junction."
         )
 
-    # Check each existing component for redirection.
+    # Inspect the original path components before resolving them.
     current = root
-
-    if current.is_symlink() or current.is_junction():
-        raise PermissionError("Project root cannot be a link or junction.")
 
     for part in relative.parts:
         current = current / part
 
-        if current.is_symlink() or current.is_junction():
+        if _is_link_or_junction(current):
             raise PermissionError(
                 f"Symbolic links and junctions are forbidden: {current}"
             )
 
-    return candidate
+    # Resolve the final destination and enforce the boundary again.
+    resolved = lexical_path.resolve(strict=False)
+
+    try:
+        resolved.relative_to(root)
+    except ValueError as error:
+        raise PermissionError(
+            f"Resolved path escapes project root: {resolved}"
+        ) from error
+
+    return resolved
 
 
 def validate_project_directories() -> None:
@@ -73,11 +99,11 @@ def validate_project_directories() -> None:
     )
 
     for directory in directories:
-        resolved = resolve_project_path(directory)
+        safe_directory = resolve_project_path(directory)
 
-        if not resolved.is_dir():
+        if not safe_directory.is_dir():
             raise NotADirectoryError(
-                f"Required project directory is missing: {resolved}"
+                f"Required project directory is missing: {safe_directory}"
             )
 
 
@@ -107,7 +133,7 @@ if __name__ == "__main__":
     validate_project_directories()
     prepare_project_directories()
 
-    print("Project directories validated successfully.")
+    print("\nProject directories validated successfully.")
     print("Reels:", resolve_project_path(REELS_DIR))
     print("Database:", resolve_project_path(DATABASE_DIR))
     print("Reports:", resolve_project_path(REPORTS_DIR))
