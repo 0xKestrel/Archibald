@@ -14,6 +14,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 REELS_DIR = PROJECT_ROOT / "Reels"
 DATABASE_DIR = PROJECT_ROOT / "Database"
 REPORTS_DIR = PROJECT_ROOT / "Reports"
+PROCESSING_DIR = PROJECT_ROOT / "Processing"
+AUDIO_DIR = PROCESSING_DIR / "Audio"
+FRAMES_DIR = PROCESSING_DIR / "Frames"
+TRANSCRIPTS_DIR = PROCESSING_DIR / "Transcripts"
+
+WHISPER_MODEL_DIR = PROJECT_ROOT / "Models" / "Whisper"
 
 # Persistent inventory database.
 DATABASE_FILE = DATABASE_DIR / "archibald.db"
@@ -57,12 +63,16 @@ def resolve_project_path(path: Path) -> Path:
 
 
 def validate_project_directories() -> None:
-    """
-    Confirm the required project directories exist
-    and remain within the permitted project boundary.
-    """
+    """Validate the essential project directories."""
 
-    for directory in (REELS_DIR, DATABASE_DIR, REPORTS_DIR):
+    directories = (
+        REELS_DIR,
+        DATABASE_DIR,
+        REPORTS_DIR,
+        PROCESSING_DIR,
+    )
+
+    for directory in directories:
         resolved = resolve_project_path(directory)
 
         if not resolved.is_dir():
@@ -71,12 +81,35 @@ def validate_project_directories() -> None:
             )
 
 
+def prepare_project_directories() -> None:
+    """Create Archibald's required working directories."""
+
+    directories = (
+        AUDIO_DIR,
+        FRAMES_DIR,
+        TRANSCRIPTS_DIR,
+        WHISPER_MODEL_DIR,
+    )
+
+    for directory in directories:
+        safe_directory = resolve_project_path(directory)
+        safe_directory.mkdir(parents=True, exist_ok=True)
+
+        if not safe_directory.is_dir():
+            raise NotADirectoryError(
+                f"Could not prepare directory: {safe_directory}"
+            )
+
+
 if __name__ == "__main__":
     print("Archibald project root:", PROJECT_ROOT)
 
     validate_project_directories()
+    prepare_project_directories()
 
     print("Project directories validated successfully.")
     print("Reels:", resolve_project_path(REELS_DIR))
     print("Database:", resolve_project_path(DATABASE_DIR))
     print("Reports:", resolve_project_path(REPORTS_DIR))
+    print("Processing:", resolve_project_path(PROCESSING_DIR))
+    print("Whisper models:", resolve_project_path(WHISPER_MODEL_DIR))
