@@ -14,6 +14,7 @@ from .config import (
 )
 
 import time
+import math
 
 from rich.console import Console
 from rich.progress import (
@@ -42,6 +43,32 @@ MIN_ANALYSIS_CONFIDENCE = 0.75
 CALIBRATION_MODE = True
 
 console = Console()
+
+
+# ---------------------------------------------------------
+# VALIDATION HELPERS
+# ---------------------------------------------------------
+
+def get_language_probability_issue(transcript: dict) -> str | None:
+    """Validate Whisper's language probability."""
+
+    probability = transcript.get("language_probability")
+
+    if isinstance(probability, bool) or not isinstance(
+        probability, (int, float)
+    ):
+        return "Whisper language identification confidence is missing or invalid."
+
+    if not math.isfinite(probability) or not 0.0 <= probability <= 1.0:
+        return "Whisper language identification confidence is outside the valid range."
+
+    if probability < MIN_LANGUAGE_PROBABILITY:
+        return (
+            "Whisper language identification confidence is below "
+            f"{MIN_LANGUAGE_PROBABILITY:.2f}."
+        )
+
+    return None
 
 
 # ---------------------------------------------------------
@@ -488,14 +515,11 @@ def apply_evidence_guard(
     The model cannot recover missing information by guessing.
     """
 
-    language_probability = transcript.get(
-        "language_probability"
+    language_probability_issue = get_language_probability_issue(
+    transcript
     )
 
-    low_language_confidence = (
-        isinstance(language_probability, (int, float))
-        and language_probability < MIN_LANGUAGE_PROBABILITY
-    )
+    low_language_confidence = language_probability_issue is not None
 
     unreliable_transcript = (
         analysis.transcript_quality != "reliable"
@@ -508,8 +532,7 @@ def apply_evidence_guard(
 
     if low_language_confidence:
         issues.append(
-            "Python safeguard: Whisper language identification "
-            "confidence is below the configured threshold."
+            f"Python safeguard: {language_probability_issue}"
         )
 
     if unreliable_transcript:
@@ -575,18 +598,12 @@ def evaluate_review_requirements(
 
     reasons = []
 
-    language_probability = transcript.get(
-        "language_probability"
+    language_probability_issue = get_language_probability_issue(
+        transcript
     )
 
-    if (
-        isinstance(language_probability, (int, float))
-        and language_probability < MIN_LANGUAGE_PROBABILITY
-    ):
-        reasons.append(
-            "Whisper language identification confidence is below "
-            f"{MIN_LANGUAGE_PROBABILITY:.2f}."
-        )
+    if language_probability_issue is not None:
+        reasons.append(language_probability_issue)
 
     if analysis.transcript_quality != "reliable":
         reasons.append(
