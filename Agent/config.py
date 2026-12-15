@@ -16,6 +16,7 @@ PROCESSING_DIR = PROJECT_ROOT / "Processing"
 AUDIO_DIR = PROCESSING_DIR / "Audio"
 FRAMES_DIR = PROCESSING_DIR / "Frames"
 TRANSCRIPTS_DIR = PROCESSING_DIR / "Transcripts"
+ANALYSES_DIR = PROCESSING_DIR / "Analyses"
 
 WHISPER_MODEL_DIR = PROJECT_ROOT / "Models" / "Whisper"
 
@@ -114,6 +115,7 @@ def prepare_project_directories() -> None:
         AUDIO_DIR,
         FRAMES_DIR,
         TRANSCRIPTS_DIR,
+        ANALYSES_DIR,
         WHISPER_MODEL_DIR,
     )
 
