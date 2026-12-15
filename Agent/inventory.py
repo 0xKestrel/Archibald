@@ -6,7 +6,6 @@ import subprocess
 import uuid
 
 from pathlib import Path
-from datetime import datetime, timezone
 
 from tqdm import tqdm
 
@@ -46,17 +45,13 @@ def generate_reel_id(relative_path: str) -> str:
     return str(
         uuid.uuid5(
             VIDEO_ID_NAMESPACE,
-            relative_path.casefold()
+            relative_path.casefold(),
         )
     )
 
 
 def discover_videos() -> list[Path]:
-    """
-    Recursively discover MP4 files inside Reels.
-
-    Symbolic links and junctions are not followed.
-    """
+    """Recursively discover MP4 files inside Reels."""
 
     root = resolve_project_path(REELS_DIR)
 
@@ -68,26 +63,19 @@ def discover_videos() -> list[Path]:
 
     while directories:
         current_directory = directories.pop()
-
-        # Validate the directory before scanning it.
         safe_directory = resolve_project_path(current_directory)
 
         with _scan_directory(safe_directory) as entries:
-
             for entry in entries:
-
                 entry_path = Path(entry.path)
 
-                # Do not follow symbolic links or junctions.
-                if entry.is_symlink():
-                    continue
-
-                if entry.is_junction():
+                # Never follow links or junctions.
+                if entry.is_symlink() or entry.is_junction():
                     continue
 
                 if entry.is_dir(follow_symlinks=False):
-                    resolve_project_path(entry_path)
-                    directories.append(entry_path)
+                    safe_child = resolve_project_path(entry_path)
+                    directories.append(safe_child)
                     continue
 
                 if not entry.is_file(follow_symlinks=False):
@@ -103,7 +91,7 @@ def discover_videos() -> list[Path]:
 
     return sorted(
         discovered,
-        key=lambda path: str(path).casefold()
+        key=lambda path: str(path).casefold(),
     )
 
 
@@ -116,9 +104,13 @@ def _scan_directory(path: Path):
 
 
 def calculate_sha256(file_path: Path) -> str:
-    """Calculate a file's SHA-256 hash without loading it all into RAM."""
+    """Calculate SHA-256 without loading the entire file into RAM."""
 
     safe_path = resolve_project_path(file_path)
+
+    if not safe_path.is_file():
+        raise FileNotFoundError(safe_path)
+
     digest = hashlib.sha256()
 
     with safe_path.open("rb") as file:
@@ -132,6 +124,9 @@ def extract_metadata(file_path: Path) -> dict:
     """Extract media metadata using FFprobe."""
 
     safe_path = resolve_project_path(file_path)
+
+    if not safe_path.is_file():
+        raise FileNotFoundError(safe_path)
 
     command = [
         FFPROBE,
@@ -182,106 +177,226 @@ def extract_metadata(file_path: Path) -> dict:
     return metadata
 
 
+def _insert_event(
+    connection,
+    reel_id: str,
+    event_type: str,
+    details: str,
+    timestamp: str,
+) -> None:
+    """Insert one processing-history event."""
+
+    connection.execute(
+        """
+        INSERT INTO processing_events (
+            reel_id,
+            event_type,
+            details,
+            created_at
+        )
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            reel_id,
+            event_type,
+            details,
+            timestamp,
+        ),
+    )
+
+
 def save_reel(
     file_path: Path,
     sha256: str,
     metadata: dict,
-) -> None:
-    """Insert or update a video record in SQLite."""
+) -> str:
+    """
+    Insert or update a Reel.
+
+    Unchanged videos do not generate duplicate inventory events.
+    Changed videos are flagged for reprocessing.
+    Existing generated outputs are never deleted.
+    """
 
     safe_path = resolve_project_path(file_path)
+
+    if not safe_path.is_file():
+        raise FileNotFoundError(safe_path)
 
     relative_path = safe_path.relative_to(
         PROJECT_ROOT.resolve()
     ).as_posix()
 
     reel_id = generate_reel_id(relative_path)
-
     now = current_timestamp()
+    file_size = safe_path.stat().st_size
 
     with get_connection() as connection:
 
-        connection.execute(
+        existing = connection.execute(
             """
-            INSERT INTO reels (
-                reel_id,
-                filename,
-                relative_path,
-                sha256,
-                size_bytes,
-                duration_seconds,
-                width,
-                height,
-                frame_rate,
-                video_codec,
-                audio_codec,
-                status,
-                processing_stage,
-                created_at,
-                updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-
-            ON CONFLICT(relative_path)
-            DO UPDATE SET
-                filename = excluded.filename,
-                sha256 = excluded.sha256,
-                size_bytes = excluded.size_bytes,
-                duration_seconds = excluded.duration_seconds,
-                width = excluded.width,
-                height = excluded.height,
-                frame_rate = excluded.frame_rate,
-                video_codec = excluded.video_codec,
-                audio_codec = excluded.audio_codec,
-                updated_at = excluded.updated_at
+            SELECT reel_id, sha256
+            FROM reels
+            WHERE relative_path = ?
             """,
-            (
-                reel_id,
-                safe_path.name,
-                relative_path,
-                sha256,
-                safe_path.stat().st_size,
-                metadata["duration_seconds"],
-                metadata["width"],
-                metadata["height"],
-                metadata["frame_rate"],
-                metadata["video_codec"],
-                metadata["audio_codec"],
-                "PENDING",
-                "INVENTORIED",
-                now,
-                now,
-            ),
-        )
+            (relative_path,),
+        ).fetchone()
 
-        connection.execute(
-            """
-            INSERT INTO processing_events (
-                reel_id,
-                event_type,
-                details,
-                created_at
+        if existing is None:
+
+            connection.execute(
+                """
+                INSERT INTO reels (
+                    reel_id,
+                    filename,
+                    relative_path,
+                    sha256,
+                    size_bytes,
+                    duration_seconds,
+                    width,
+                    height,
+                    frame_rate,
+                    video_codec,
+                    audio_codec,
+                    status,
+                    processing_stage,
+                    created_at,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    reel_id,
+                    safe_path.name,
+                    relative_path,
+                    sha256,
+                    file_size,
+                    metadata["duration_seconds"],
+                    metadata["width"],
+                    metadata["height"],
+                    metadata["frame_rate"],
+                    metadata["video_codec"],
+                    metadata["audio_codec"],
+                    "PENDING",
+                    "INVENTORIED",
+                    now,
+                    now,
+                ),
             )
-            VALUES (?, ?, ?, ?)
-            """,
-            (
+
+            _insert_event(
+                connection,
                 reel_id,
                 "INVENTORIED",
-                "Video metadata and SHA-256 recorded.",
+                "New video discovered. Metadata and SHA-256 recorded.",
                 now,
-            ),
-        )
+            )
+
+        else:
+
+            previous_hash = existing["sha256"]
+            content_changed = previous_hash != sha256
+
+            if content_changed:
+
+                connection.execute(
+                    """
+                    UPDATE reels
+                    SET
+                        filename = ?,
+                        sha256 = ?,
+                        size_bytes = ?,
+                        duration_seconds = ?,
+                        width = ?,
+                        height = ?,
+                        frame_rate = ?,
+                        video_codec = ?,
+                        audio_codec = ?,
+                        status = 'PENDING',
+                        processing_stage = 'INVENTORIED',
+                        classification = NULL,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE relative_path = ?
+                    """,
+                    (
+                        safe_path.name,
+                        sha256,
+                        file_size,
+                        metadata["duration_seconds"],
+                        metadata["width"],
+                        metadata["height"],
+                        metadata["frame_rate"],
+                        metadata["video_codec"],
+                        metadata["audio_codec"],
+                        (
+                            "Source content changed. Previous generated "
+                            "outputs have been retained and must not be "
+                            "treated as current."
+                        ),
+                        now,
+                        relative_path,
+                    ),
+                )
+
+                _insert_event(
+                    connection,
+                    reel_id,
+                    "SOURCE_CHANGED",
+                    (
+                        f"SHA-256 changed from {previous_hash} "
+                        f"to {sha256}. Reprocessing required. "
+                        "Previous outputs were retained."
+                    ),
+                    now,
+                )
+
+            else:
+
+                # Metadata refresh only. Preserve processing state.
+                connection.execute(
+                    """
+                    UPDATE reels
+                    SET
+                        filename = ?,
+                        size_bytes = ?,
+                        duration_seconds = ?,
+                        width = ?,
+                        height = ?,
+                        frame_rate = ?,
+                        video_codec = ?,
+                        audio_codec = ?,
+                        updated_at = ?
+                    WHERE relative_path = ?
+                    """,
+                    (
+                        safe_path.name,
+                        file_size,
+                        metadata["duration_seconds"],
+                        metadata["width"],
+                        metadata["height"],
+                        metadata["frame_rate"],
+                        metadata["video_codec"],
+                        metadata["audio_codec"],
+                        now,
+                        relative_path,
+                    ),
+                )
+
+    return reel_id
 
 
 def export_csv() -> None:
     """Export the complete inventory to CSV."""
 
     output_path = resolve_project_path(INVENTORY_CSV)
-    resolve_project_path(REPORTS_DIR)
+    report_directory = resolve_project_path(REPORTS_DIR)
 
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    report_directory.mkdir(parents=True, exist_ok=True)
 
-    temporary_path = output_path.with_suffix(".tmp")
+    temporary_path = resolve_project_path(
+        output_path.with_suffix(".tmp")
+    )
 
     columns = [
         "reel_id",
@@ -315,7 +430,6 @@ def export_csv() -> None:
     ) as csv_file:
 
         writer = csv.writer(csv_file)
-
         writer.writerow(columns)
 
         for record in records:
@@ -334,14 +448,11 @@ def run_inventory() -> None:
     print("\nARCHIBALD: INVENTORY ENGINE")
     print("=" * 45)
 
-    # Validate all project directories.
     resolve_project_path(REELS_DIR)
     resolve_project_path(REPORTS_DIR)
 
-    # Ensure database exists.
     initialise_database()
 
-    # Confirm FFprobe is available.
     subprocess.run(
         [FFPROBE, "-version"],
         capture_output=True,
@@ -360,13 +471,15 @@ def run_inventory() -> None:
     successful = 0
     failed = []
 
-    for video in tqdm(videos, desc="Inventorising", unit="video"):
-
+    for video in tqdm(
+        videos,
+        desc="Inventorising",
+        unit="video",
+    ):
         try:
             safe_video = resolve_project_path(video)
 
             sha256 = calculate_sha256(safe_video)
-
             metadata = extract_metadata(safe_video)
 
             save_reel(
