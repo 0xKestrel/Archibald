@@ -1,6 +1,11 @@
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 from Agent.analysis import (
+    EXPECTED_FRAME_COUNT,
+    load_frame_images,
     CALIBRATION_MODE,
     MIN_ANALYSIS_CONFIDENCE,
     MIN_LANGUAGE_PROBABILITY,
@@ -20,6 +25,11 @@ def make_analysis(**overrides):
         "topic_tags": ["learning"],
         "usefulness": "high",
         "visual_value": "unknown",
+        "visual_summary": "The sampled frames are unclear.",
+        "visual_dependence": "unknown",
+        "reconstruction_feasibility": "unknown",
+        "personal_relevance": "unknown",
+        "personal_relevance_reason": "No clear profile match.",
         "transcript_quality": "reliable",
         "transcript_issues": [],
         "spoken_language": "English",
@@ -237,6 +247,56 @@ class TestReviewRequirements(unittest.TestCase):
             any("missing or invalid" in reason for reason in reasons)
         )
 
+class TestFrameLoading(unittest.TestCase):
+
+    def create_test_jpeg(self, path):
+        from io import BytesIO
+        from PIL import Image
+
+        image_buffer = BytesIO()
+        Image.new("RGB", (16, 16), color="white").save(
+            image_buffer,
+            format="JPEG"
+        )
+        path.write_bytes(image_buffer.getvalue())
+
+    def test_loads_exactly_five_project_local_jpegs(self):
+        from Agent import analysis
+
+        with tempfile.TemporaryDirectory(
+            dir=analysis.PROJECT_ROOT
+        ) as temporary:
+            root = Path(temporary)
+            frame_dir = root / "test-reel"
+            frame_dir.mkdir()
+
+            for index in range(1, EXPECTED_FRAME_COUNT + 1):
+                self.create_test_jpeg(
+                    frame_dir / f"frame_{index:02d}.jpg"
+                )
+
+            with patch.object(analysis, "FRAMES_DIR", root):
+                images, metadata = load_frame_images("test-reel")
+
+            self.assertEqual(len(images), EXPECTED_FRAME_COUNT)
+            self.assertEqual(metadata["frame_count"], EXPECTED_FRAME_COUNT)
+            self.assertEqual(len(metadata["frame_files"]), EXPECTED_FRAME_COUNT)
+
+    def test_rejects_incomplete_frame_set(self):
+        from Agent import analysis
+
+        with tempfile.TemporaryDirectory(
+            dir=analysis.PROJECT_ROOT
+        ) as temporary:
+            root = Path(temporary)
+            frame_dir = root / "test-reel"
+            frame_dir.mkdir()
+
+            self.create_test_jpeg(frame_dir / "frame_01.jpg")
+
+            with patch.object(analysis, "FRAMES_DIR", root):
+                with self.assertRaises(ValueError):
+                    load_frame_images("test-reel")
 
 if __name__ == "__main__":
     unittest.main()
